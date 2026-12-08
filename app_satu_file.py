@@ -8,10 +8,13 @@ Menjalankan:   streamlit run app_satu_file.py
 Pustaka:       pip install streamlit pandas
 """
 
+import calendar
 import csv
+import html
+import json
 import math
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import streamlit as st
@@ -641,7 +644,7 @@ ss.setdefault("antre_tab", None)
 IKON = {"ok": "✅", "warn": "⚠️", "bad": "❌"}
 
 mode_penelitian = st.query_params.get("mode") == "penelitian" or ss.get("buka_penelitian", False)
-DAFTAR_TAB = ["beranda", "profil", "menu", "hasil"]
+DAFTAR_TAB = ["beranda", "profil", "menu", "hasil", "kalender"]
 if mode_penelitian:
     DAFTAR_TAB.append("evaluasi")
 
@@ -650,6 +653,7 @@ LABEL_TAB = {
     "profil": "1. Isi Profil",
     "menu": "2. Pilih Menu",
     "hasil": "3. Hasil & Gizi",
+    "kalender": "📅 Kalender",
     "evaluasi": "🔬 Evaluasi (Skripsi)",
 }
 
@@ -677,15 +681,48 @@ def aksi_reset_bobot():
     st.toast("Preferensi belajar direset.")
 
 
+def pilih_tanggal_kalender(d):
+    """Set tanggal aktif di kalender dan sinkronkan bulan, tahun, serta widget input."""
+    ss.kal_tanggal = d
+    ss.kal_bulan = d.month
+    ss.kal_tahun = d.year
+    ss.kal_input = d
+
+
 def aksi_simpan_rencana(item):
-    ss.riwayat.insert(0, item)
-    del ss.riwayat[20:]
-    ss.antre_tab = "beranda"
-    st.toast("💾 Rencana disimpan! Menampilkan hasil riwayat rencana.", icon="✅")
+    """Simpan rencana ke kalender pada tanggal yang dipilih, lalu buka tab Kalender."""
+    ada = any(r["tanggal"] == item["tanggal"] for r in ss.riwayat)
+    gabung_riwayat([item])
+    d = date.fromisoformat(item["tanggal"])
+    pilih_tanggal_kalender(d)
+    ss.antre_tab = "kalender"
+    st.toast("💾 Rencana tanggal ini diperbarui." if ada else "💾 Rencana disimpan ke kalender.", icon="✅")
+
+
+def geser_bulan(delta):
+    """Pindah kalender ke bulan sebelumnya (-1) atau berikutnya (+1)."""
+    m = ss.kal_bulan - 1 + delta
+    ss.kal_tahun = max(2024, min(2100, ss.kal_tahun + m // 12))
+    ss.kal_bulan = m % 12 + 1
+
+
+def ke_hari_ini():
+    pilih_tanggal_kalender(hari_ini())
+
+
+def sinkron_tanggal():
+    """Dipanggil saat kotak tanggal diubah: simpan pilihan agar kalender langsung menyorotnya."""
+    pilih_tanggal_kalender(ss.kal_input)
+
+
+def aksi_hapus_tanggal(tanggal):
+    ss.riwayat = [r for r in ss.riwayat if r["tanggal"] != tanggal]
+    st.toast("Rencana dihapus dari kalender.")
 
 
 def aksi_hapus_riwayat():
     ss.riwayat = []
+    st.toast("Seluruh riwayat dihapus.")
 
 
 def aksi_ulang():
@@ -695,6 +732,198 @@ def aksi_ulang():
 
 def sekarang():
     return datetime.now(timezone(timedelta(hours=7))).strftime("%d %b %Y, %H:%M")
+
+
+# ---------------------------------------------------------------------------
+# KALENDER DAN RIWAYAT RENCANA
+# ---------------------------------------------------------------------------
+BULAN = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober",
+         "November", "Desember"]
+HARI_PENDEK = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"]
+HARI_PANJANG = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+TUJUAN_LABEL = {-500: "Turun berat badan", 0: "Jaga berat badan", 300: "Naik berat badan"}
+WARNA_STATUS = {"pas": "#1f6f54", "hampir": "#e0961e", "perlu": "#b3402f"}
+LABEL_STATUS = {"pas": "Sesuai target", "hampir": "Hampir sesuai", "perlu": "Perlu disesuaikan"}
+BATAS_RIWAYAT = 400          # jumlah maksimal rencana yang disimpan
+KUNCI_GIZI = ["protein", "lemak", "karbo", "serat", "natrium", "gula"]
+
+
+def hari_ini():
+    """Tanggal hari ini menurut WIB (UTC+7)."""
+    return datetime.now(timezone(timedelta(hours=7))).date()
+
+
+def fmt_tanggal(d):
+    """Contoh: Selasa, 8 Desember 2026."""
+    return f"{HARI_PANJANG[d.weekday()]}, {d.day} {BULAN[d.month - 1]} {d.year}"
+
+
+def status_rencana(rows):
+    """Ringkas hasil evaluasi gizi menjadi satu status: pas, hampir, atau perlu."""
+    if any(r["st"] == "bad" for r in rows):
+        return "perlu"
+    if any(r["st"] == "warn" for r in rows):
+        return "hampir"
+    return "pas"
+
+
+def buat_item(tanggal, t, rows, pilihan, daftar_waktu, user, profil):
+    """Susun satu catatan riwayat dari rencana yang sedang dilihat."""
+    return {
+        "tanggal": tanggal.isoformat(),
+        "dibuat": sekarang(),
+        "tujuan": TUJUAN_LABEL.get(user["tujuan"], "Jaga berat badan"),
+        "target": round(t["tTarget"]),
+        "kkal": round(t["kkal"]),
+        "status": status_rencana(rows),
+        "bb": float(user["bb"]),
+        "imt": round(float(profil["imt"]), 1),
+        "menu": [
+            {"waktu": w["nama"], "nama": pilihan[w["id"]]["m"]["nama"], "kkal": float(pilihan[w["id"]]["m"]["kkal"]),
+             "porsi": float(pilihan[w["id"]]["m"]["mult"])}
+            for w in daftar_waktu if w["id"] in pilihan
+        ],
+        "gizi": {k: round(float(t[k]), 1) for k in KUNCI_GIZI},
+    }
+
+
+def bersihkan_item(x):
+    """
+    Periksa dan rapikan satu catatan dari file yang diunggah. Mengembalikan None bila tidak valid.
+    Hanya tipe data sederhana yang diterima, teks dibatasi panjangnya.
+    """
+    try:
+        d = date.fromisoformat(str(x["tanggal"]))
+        status = x.get("status") if x.get("status") in WARNA_STATUS else "hampir"
+        menu = []
+        for m in list(x.get("menu", []))[:8]:
+            menu.append({"waktu": str(m.get("waktu", ""))[:30], "nama": str(m.get("nama", ""))[:120],
+                         "kkal": float(m.get("kkal", 0)), "porsi": float(m.get("porsi", 1))})
+        gizi = {k: round(float(x.get("gizi", {}).get(k, 0)), 1) for k in KUNCI_GIZI}
+        return {
+            "tanggal": d.isoformat(), "dibuat": str(x.get("dibuat", ""))[:40], "tujuan": str(x.get("tujuan", ""))[:40],
+            "target": int(float(x.get("target", 0))), "kkal": int(float(x.get("kkal", 0))), "status": status,
+            "bb": float(x.get("bb", 0)), "imt": float(x.get("imt", 0)), "menu": menu, "gizi": gizi,
+        }
+    except Exception:
+        return None
+
+
+def gabung_riwayat(baru):
+    """Gabungkan catatan baru ke ss.riwayat. Satu tanggal hanya punya satu rencana (yang baru menggantikan)."""
+    peta = {r["tanggal"]: r for r in ss.riwayat}
+    for r in baru:
+        peta[r["tanggal"]] = r
+    urut = sorted(peta.values(), key=lambda r: r["tanggal"], reverse=True)
+    ss.riwayat = urut[:BATAS_RIWAYAT]
+
+
+def riwayat_tabel(daftar_riwayat=None):
+    """Riwayat dalam bentuk tabel (DataFrame) untuk ditampilkan dan diunduh."""
+    sumber = ss.riwayat if daftar_riwayat is None else daftar_riwayat
+    return pd.DataFrame([
+        {
+            "Tanggal": r["tanggal"],
+            "Hari": fmt_tanggal(date.fromisoformat(r["tanggal"])).split(",")[0],
+            "Tujuan": r["tujuan"],
+            "Kalori (kkal)": r["kkal"],
+            "Target (kkal)": r["target"],
+            "Status": LABEL_STATUS[r["status"]],
+            "Protein (g)": r["gizi"]["protein"],
+            "Natrium (mg)": r["gizi"]["natrium"],
+            "Gula (g)": r["gizi"]["gula"],
+            "Menu": " | ".join(f"{m['waktu']}: {m['nama']}" for m in r["menu"]),
+            "Diperbarui": r.get("dibuat", "-"),
+        }
+        for r in sumber
+    ])
+
+
+def tabel_jadwal_mendatang(peta, mulai, jumlah_hari=14):
+    """Tabel jadwal mulai `mulai` (hari ini dan seterusnya) beserta status rencana bila sudah ada."""
+    baris = []
+    for offset in range(jumlah_hari):
+        d = mulai + timedelta(days=offset)
+        r = peta.get(d.isoformat())
+        if offset == 0:
+            penanda = "📍 Hari ini"
+        elif offset == 1:
+            penanda = "Besok"
+        else:
+            penanda = f"+{offset} hari"
+
+        if r:
+            status_str = f"{'✅' if r['status'] == 'pas' else ('⚠️' if r['status'] == 'hampir' else '❌')} {LABEL_STATUS[r['status']]}"
+            kal_str = f"{r['kkal']} / {r['target']} kkal"
+            menu_str = " | ".join(f"{m['waktu']}: {m['nama']}" for m in r["menu"]) or "(Belum ada menu)"
+        else:
+            status_str = "⏳ Belum ada rencana"
+            kal_str = "-"
+            menu_str = "-"
+
+        baris.append({
+            "Tanggal": d.isoformat(),
+            "Hari": HARI_PANJANG[d.weekday()],
+            "Keterangan": penanda,
+            "Status": status_str,
+            "Kalori": kal_str,
+            "Rencana Menu": menu_str,
+        })
+    return pd.DataFrame(baris)
+
+
+def kalender_html(tahun, bulan, peta, dipilih):
+    """Kalender bulanan (HTML). Titik berwarna menandai tanggal yang punya rencana tersimpan."""
+    hari_ini_ = hari_ini()
+    kepala = "".join(f'<th style="padding:4px 0;font-size:.78rem;opacity:.7">{h}</th>' for h in HARI_PENDEK)
+    baris = ""
+    for minggu in calendar.Calendar(0).monthdayscalendar(tahun, bulan):
+        sel = ""
+        for hari in minggu:
+            if hari == 0:
+                sel += "<td></td>"
+                continue
+            d = date(tahun, bulan, hari)
+            r = peta.get(d.isoformat())
+            titik = (f'<div style="width:9px;height:9px;border-radius:50%;margin:2px auto 0;'
+                     f'background:{WARNA_STATUS[r["status"]]}"></div>') if r else '<div style="height:11px"></div>'
+            gaya = "padding:5px 0;border-radius:10px;"
+            if d == dipilih:
+                gaya += "background:rgba(31,111,84,.22);"
+            if d == hari_ini_:
+                gaya += "outline:2px solid #1f6f54;"
+            sel += f'<td style="padding:2px"><div style="{gaya}"><span style="font-size:.92rem">{hari}</span>{titik}</div></td>'
+        baris += f"<tr>{sel}</tr>"
+    return (f'<table style="width:100%;border-collapse:collapse;table-layout:fixed;text-align:center">'
+            f"<tr>{kepala}</tr>{baris}</table>")
+
+
+def tampil_detail(r):
+    """Tampilkan satu rencana: tanggal, status, menu, dan gizi."""
+    d = date.fromisoformat(r["tanggal"])
+    warna = WARNA_STATUS[r["status"]]
+    st.markdown(
+        f'<div style="border-left:6px solid {warna};padding:10px 14px;border-radius:10px;background:rgba(127,127,127,.10)">'
+        f'<b>{fmt_tanggal(d)}</b><br><span style="color:{warna};font-weight:600">{LABEL_STATUS[r["status"]]}</span>'
+        f' · {r["kkal"]} dari {r["target"]} kkal · {html.escape(r["tujuan"])}</div>',
+        unsafe_allow_html=True,
+    )
+    for m in r["menu"]:
+        st.markdown(f"- **{m['waktu']}:** {m['nama']} ({m['kkal']:g} kkal, porsi ×{m['porsi']:g})")
+    g = r["gizi"]
+    kotak = "".join(
+        f'<div style="flex:1;text-align:center;padding:6px 2px;border-radius:10px;background:rgba(127,127,127,.12)">'
+        f'<div style="font-size:.7rem;opacity:.7">{n}</div><b style="font-size:.85rem">{g[k]:g}{u}</b></div>'
+        for n, k, u in [("Protein", "protein", " g"), ("Lemak", "lemak", " g"), ("Karbo", "karbo", " g"),
+                        ("Serat", "serat", " g"), ("Natrium", "natrium", " mg"), ("Gula", "gula", " g")]
+    )
+    st.markdown(f'<div style="display:flex;gap:6px;margin:8px 0">{kotak}</div>', unsafe_allow_html=True)
+
+
+ss.setdefault("kal_tanggal", hari_ini())     # tanggal yang sedang dilihat di tab Kalender
+ss.setdefault("kal_bulan", hari_ini().month)
+ss.setdefault("kal_tahun", hari_ini().year)
+ss.setdefault("unggah_ver", 0)
 
 
 def ring_html(persen, tengah, kecil):
@@ -910,10 +1139,12 @@ if nav == "beranda":
 
     if ss.riwayat:
         with st.container(border=True):
-            st.markdown("**📜 Hasil Rencana Tersimpan**")
-            for r in ss.riwayat[:5]:
-                st.markdown(f"- **{r['tgl']}** · {r['kkal']} kkal (Target {r['target']}) → {', '.join(r['menu'])}")
-            st.button("Hapus Riwayat", on_click=aksi_hapus_riwayat, key="hapus_riwayat")
+            st.markdown("**📜 Rencana Tersimpan Terakhir**")
+            for r in ss.riwayat[:3]:
+                d = date.fromisoformat(r["tanggal"])
+                st.markdown(f"- **{d.day} {BULAN[d.month - 1][:3]} {d.year}** · {r['kkal']} kkal "
+                            f"(target {r['target']}) · {LABEL_STATUS[r['status']]}")
+            st.button("📅 Buka Kalender & Riwayat", on_click=pindah_tab, args=("kalender",), key="buka_kalender")
 
 
 # ---------------------------------------------------------------------------
@@ -1191,14 +1422,15 @@ elif nav == "hasil":
             with st.expander("📄 Lihat Tabel Lengkap Kandungan Gizi"):
                 st.dataframe(df, hide_index=True, width="stretch")
 
-            item = {
-                "tgl": sekarang(), "kkal": round(t["kkal"]), "target": round(t["tTarget"]),
-                "menu": [pilihan[w["id"]]["m"]["nama"] for w in daftar_waktu if w["id"] in pilihan],
-            }
+            tgl_simpan = st.date_input("📅 Simpan rencana ini untuk tanggal", value=hari_ini(), format="DD/MM/YYYY",
+                                       key="tgl_simpan")
+            item = buat_item(tgl_simpan, t, rows, pilihan, daftar_waktu, ss.user, ss.profil)
+            if any(r["tanggal"] == item["tanggal"] for r in ss.riwayat):
+                st.caption("Sudah ada rencana di tanggal ini. Menyimpan akan menggantinya.")
 
             st.write("")
             b1, b2, b3, b4 = st.columns(4)
-            b1.button("💾 Simpan Rencana", type="primary", on_click=aksi_simpan_rencana, args=(item,))
+            b1.button("💾 Simpan ke Kalender", type="primary", on_click=aksi_simpan_rencana, args=(item,))
             b2.button("🔄 Ganti Pilihan Menu", on_click=pindah_tab, args=("menu",))
             b3.download_button("📥 Unduh CSV", df.to_csv(index=False).encode("utf-8"),
                                file_name="rencana_makan.csv", mime="text/csv", width="stretch")
@@ -1206,7 +1438,183 @@ elif nav == "hasil":
 
 
 # ---------------------------------------------------------------------------
-# TAB 5: EVALUASI SKRIPSI (TERSEMBUNYI UNTUK PENGGUNA UMUM)
+# TAB 5: KALENDER & RIWAYAT RENCANA
+# ---------------------------------------------------------------------------
+elif nav == "kalender":
+    st.subheader("📅 Kalender & Riwayat Rencana Makan")
+    st.caption("Simpan rencana dari tab Hasil, lalu pantau jadwal mulai hari ini dan seterusnya serta riwayat per tanggal.")
+
+    today = hari_ini()
+    tahun, bulan, dipilih = ss.kal_tahun, ss.kal_bulan, ss.kal_tanggal
+    nama_bulan = BULAN[bulan - 1]
+    peta = {r["tanggal"]: r for r in ss.riwayat}
+
+    # --- navigasi bulan (satu baris) ---
+    try:
+        baris_nav = st.container(horizontal=True, vertical_alignment="center")
+    except TypeError:
+        baris_nav = st.container()
+    with baris_nav:
+        st.button("◀", on_click=geser_bulan, args=(-1,), key="bulan_mundur", help="Bulan sebelumnya")
+        st.markdown(f"**{nama_bulan} {tahun}**")
+        st.button("▶", on_click=geser_bulan, args=(1,), key="bulan_maju", help="Bulan berikutnya")
+        st.button(f"Hari ini ({today.day} {BULAN[today.month - 1][:3]})", on_click=ke_hari_ini, key="ke_hari_ini")
+
+    # --- kalender bulanan ---
+    st.markdown(kalender_html(tahun, bulan, peta, dipilih), unsafe_allow_html=True)
+    st.markdown(
+        '<div style="font-size:.8rem;margin:6px 0 10px">'
+        + " &nbsp; ".join(f'<span style="color:{WARNA_STATUS[k]}">●</span> {LABEL_STATUS[k]}' for k in WARNA_STATUS)
+        + ' &nbsp; <span style="outline:2px solid #1f6f54;padding:0 4px;border-radius:4px">Hari ini</span></div>',
+        unsafe_allow_html=True,
+    )
+
+    # --- pilih tanggal untuk dilihat ---
+    if "kal_input" not in ss:
+        ss.kal_input = ss.kal_tanggal
+    st.date_input("Lihat rencana pada tanggal", key="kal_input", format="DD/MM/YYYY", on_change=sinkron_tanggal)
+
+    # --- ringkasan bulan ---
+    bulan_ini = [r for r in ss.riwayat if r["tanggal"].startswith(f"{tahun:04d}-{bulan:02d}")]
+    hari_dalam_bulan = calendar.monthrange(tahun, bulan)[1]
+    if bulan_ini:
+        rata = sum(r["kkal"] for r in bulan_ini) / len(bulan_ini)
+        rata_target = sum(r["target"] for r in bulan_ini) / len(bulan_ini)
+        n_pas = sum(1 for r in bulan_ini if r["status"] == "pas")
+        kotak = "".join(
+            f'<div style="flex:1;text-align:center;padding:8px 4px;border-radius:12px;background:rgba(127,127,127,.12)">'
+            f'<div style="font-size:.72rem;opacity:.7">{n}</div><b>{v}</b></div>'
+            for n, v in [("Hari terisi", f"{len(bulan_ini)}/{hari_dalam_bulan}"),
+                         ("Rata-rata kalori", f"{rata:.0f} / {rata_target:.0f}"),
+                         ("Sesuai target", f"{n_pas} hari")]
+        )
+        st.markdown(f'<div style="display:flex;gap:8px;margin:4px 0">{kotak}</div>', unsafe_allow_html=True)
+    else:
+        st.caption("Belum ada rencana tersimpan pada bulan ini.")
+
+    # --- detail tanggal terpilih ---
+    st.markdown("---")
+    r = peta.get(dipilih.isoformat())
+    if r:
+        tampil_detail(r)
+        st.button("🗑️ Hapus rencana tanggal ini", on_click=aksi_hapus_tanggal, args=(r["tanggal"],),
+                  key="hapus_tanggal")
+    else:
+        st.info(f"Belum ada rencana untuk {fmt_tanggal(dipilih)}.")
+        c1, c2 = st.columns(2)
+        c1.button("🍽️ Buat Rencana Baru", type="primary", on_click=pindah_tab, args=("menu" if ss.profil else "profil",),
+                  key="buat_baru")
+        if ss.pilihan:
+            c2.button("📊 Lihat Hasil Saat Ini", on_click=pindah_tab, args=("hasil",), key="lihat_hasil_kal")
+
+    # --- tabel kalender: hari ini dan seterusnya ---
+    st.markdown("---")
+    st.markdown("#### 🗓️ Tabel Kalender: Hari Ini & Seterusnya")
+    st.caption(f"Acuan hari ini: **{fmt_tanggal(today)}**.")
+
+    kol_rentang, kol_buka = st.columns([2, 2])
+    rentang_hari = kol_rentang.selectbox(
+        "Rentang hari ke depan",
+        [7, 14, 21, 30],
+        index=1,
+        format_func=lambda x: f"Hari ini + {x - 1} hari ke depan ({x} hari)",
+        key="rentang_kalender_depan",
+    )
+
+    df_jadwal = tabel_jadwal_mendatang(peta, today, jumlah_hari=rentang_hari)
+    st.dataframe(df_jadwal, hide_index=True, width="stretch")
+
+    opsi_tgl_depan = [today + timedelta(days=i) for i in range(rentang_hari)]
+    default_idx = opsi_tgl_depan.index(dipilih) if dipilih in opsi_tgl_depan else 0
+    tgl_depan_pilihan = kol_buka.selectbox(
+        "Loncat ke tanggal pada tabel",
+        opsi_tgl_depan,
+        index=default_idx,
+        format_func=lambda d: f"{d.isoformat()} ({HARI_PENDEK[d.weekday()]}) — {'Ada rencana' if d.isoformat() in peta else 'Kosong'}",
+        key="loncat_tgl_depan",
+    )
+    if tgl_depan_pilihan != dipilih:
+        pilih_tanggal_kalender(tgl_depan_pilihan)
+        st.rerun()
+
+    # --- riwayat lengkap & penampil per tanggal ---
+    st.markdown("---")
+    st.markdown(f"#### 📜 Riwayat per Tanggal ({len(ss.riwayat)} rencana tersimpan)")
+    if ss.riwayat:
+        urut_riwayat = sorted(ss.riwayat, key=lambda item: item["tanggal"], reverse=True)
+        daftar_tgl_riwayat = [item["tanggal"] for item in urut_riwayat]
+
+        f_col1, f_col2 = st.columns([2, 2])
+        filter_status = f_col1.selectbox(
+            "Filter status riwayat",
+            ["semua", "pas", "hampir", "perlu"],
+            format_func=lambda k: "Semua status" if k == "semua" else LABEL_STATUS[k],
+            key="filter_status_riwayat",
+        )
+        riwayat_tersaring = (
+            urut_riwayat
+            if filter_status == "semua"
+            else [item for item in urut_riwayat if item["status"] == filter_status]
+        )
+
+        tgl_riwayat_pilihan = f_col2.selectbox(
+            "Pilih tanggal dari riwayat untuk melihat rincian",
+            daftar_tgl_riwayat,
+            index=daftar_tgl_riwayat.index(dipilih.isoformat()) if dipilih.isoformat() in daftar_tgl_riwayat else 0,
+            format_func=lambda iso: fmt_tanggal(date.fromisoformat(iso)),
+            key="pilih_tgl_riwayat",
+        )
+        if tgl_riwayat_pilihan != dipilih.isoformat():
+            pilih_tanggal_kalender(date.fromisoformat(tgl_riwayat_pilihan))
+            st.rerun()
+
+        if riwayat_tersaring:
+            st.dataframe(riwayat_tabel(riwayat_tersaring), hide_index=True, width="stretch")
+        else:
+            st.caption("Tidak ada riwayat dengan status filter tersebut.")
+
+        with st.expander("🔎 Rincian Menu & Nutrisi Tanggal Riwayat Terpilih"):
+            item_riwayat_aktif = peta.get(tgl_riwayat_pilihan)
+            if item_riwayat_aktif:
+                tampil_detail(item_riwayat_aktif)
+
+        d1, d2 = st.columns(2)
+        d1.download_button("📥 Unduh Riwayat (CSV)", riwayat_tabel().to_csv(index=False).encode("utf-8"),
+                           file_name="riwayat_rencana_makan.csv", mime="text/csv", width="stretch")
+        d2.download_button("💾 Cadangkan Riwayat (JSON)",
+                           json.dumps({"versi": 1, "riwayat": ss.riwayat}, ensure_ascii=False, indent=1).encode("utf-8"),
+                           file_name="cadangan_riwayat.json", mime="application/json", width="stretch")
+        with st.expander("🗑️ Hapus seluruh riwayat"):
+            yakin = st.checkbox("Saya yakin ingin menghapus semua riwayat", key="yakin_hapus")
+            st.button("Hapus Semua", on_click=aksi_hapus_riwayat, disabled=not yakin, key="hapus_semua")
+    else:
+        st.caption("Belum ada riwayat. Simpan rencana dari tab Hasil & Gizi.")
+
+    # --- pulihkan dari cadangan ---
+    with st.expander("♻️ Pulihkan riwayat dari file cadangan"):
+        st.caption("Riwayat disimpan sementara selama halaman terbuka. Agar tidak hilang saat halaman dimuat ulang, "
+                   "unduh cadangan (JSON) lalu unggah di sini lain kali.")
+        berkas = st.file_uploader("File cadangan (.json)", type="json", key=f"unggah_{ss.unggah_ver}")
+        if berkas is not None:
+            if berkas.size > 1_000_000:
+                st.error("File terlalu besar (maksimal 1 MB).")
+            else:
+                try:
+                    isi = json.loads(berkas.getvalue().decode("utf-8"))
+                    baru = [b for b in (bersihkan_item(x) for x in isi.get("riwayat", [])) if b]
+                except Exception:
+                    baru = []
+                if baru:
+                    gabung_riwayat(baru)
+                    ss.unggah_ver += 1
+                    st.toast(f"♻️ {len(baru)} rencana dipulihkan.", icon="✅")
+                    st.rerun()
+                else:
+                    st.error("File tidak valid atau tidak berisi riwayat.")
+
+
+# ---------------------------------------------------------------------------
+# TAB 6: EVALUASI SKRIPSI (TERSEMBUNYI UNTUK PENGGUNA UMUM)
 # ---------------------------------------------------------------------------
 elif nav == "evaluasi":
     st.subheader("Evaluasi Sistem (Mode Penelitian)")
